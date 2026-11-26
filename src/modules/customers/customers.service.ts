@@ -166,6 +166,13 @@ export class CustomersService {
     dto: CreateDuePaymentDto,
     userId: number,
   ): Promise<DuePayment> {
+    const customer = await this.findOne(customerId);
+    if (!customer.phone?.trim()) {
+      throw new BadRequestException({
+        message: 'A phone number is required before recording a due payment.',
+        reason: 'phone_required',
+      });
+    }
     const id = await this.dataSource.transaction(async (manager) => {
       if (dto.sale_id !== undefined) {
         const sale = await manager.findOne(Sale, { where: { id: dto.sale_id } });

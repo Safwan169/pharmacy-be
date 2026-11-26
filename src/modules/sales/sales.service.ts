@@ -596,9 +596,21 @@ export class SalesService {
           reason: 'customer_not_found',
         });
       }
+      if (!found.phone?.trim()) {
+        throw new BadRequestException({
+          message: 'A phone number is required for a due sale.',
+          reason: 'phone_required',
+        });
+      }
       return found.id;
     }
     const phone = normalisePhone(inline!.phone);
+    if (!phone) {
+      throw new BadRequestException({
+        message: 'A phone number is required for a due sale.',
+        reason: 'phone_required',
+      });
+    }
     if (phone) {
       const existing = await manager.findOne(Customer, { where: { phone } });
       if (existing) return existing.id;
