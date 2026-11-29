@@ -20,6 +20,7 @@ import { StockModule } from './modules/stock/stock.module';
 import { StockIntakeModule } from './modules/stock-intake/stock-intake.module';
 import { SuppliersModule } from './modules/suppliers/suppliers.module';
 import { UsersModule } from './modules/users/users.module';
+import { DesktopSyncModule } from './modules/desktop-sync/desktop-sync.module';
 
 @Module({
   imports: [
@@ -49,6 +50,7 @@ import { UsersModule } from './modules/users/users.module';
     DashboardModule,
     ReportsModule,
     AdminModule,
+    DesktopSyncModule,
   ],
 })
 export class AppModule {}
