@@ -189,6 +189,16 @@ export class CheckoutDto {
   @IsOptional()
   bank_name?: string;
 
+  @ApiPropertyOptional({
+    example: '01711000000',
+    maxLength: 20,
+    description: 'Optional customer contact captured with the sale.',
+  })
+  @IsString()
+  @MaxLength(20)
+  @IsOptional()
+  customer_phone?: string;
+
   @ApiPropertyOptional({ example: 3, description: 'Due only: an existing customer.' })
   @Type(() => Number)
   @IsInt()

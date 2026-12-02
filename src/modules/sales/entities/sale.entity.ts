@@ -140,6 +140,19 @@ export class Sale {
   @JoinColumn({ name: 'customer_id' })
   customer!: Customer | null;
 
+  @ApiPropertyOptional({
+    example: '01711000000',
+    nullable: true,
+    description: 'Customer phone captured at checkout, preserved on the sale.',
+  })
+  @Column({
+    name: 'customer_phone_snapshot',
+    type: 'varchar',
+    length: 20,
+    nullable: true,
+  })
+  customerPhoneSnapshot!: string | null;
+
   @ApiPropertyOptional({ example: 500, nullable: true, description: 'Cash handed over.' })
   @Column({
     name: 'amount_tendered',

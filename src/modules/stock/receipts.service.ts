@@ -60,11 +60,12 @@ export class ReceiptsService {
     const today = todayInDhaka();
     const sourceType = dto.source_type ?? 'supplier';
     const sourceName = dto.source_name?.trim() || null;
+    const sourcePhone = dto.source_phone?.trim() || null;
     if (sourceType === 'borrow' && sourceName === null) {
       throw new BadRequestException('Name the store this medicine was borrowed from.');
     }
-    if (sourceType !== 'borrow' && sourceName !== null) {
-      throw new BadRequestException('A source name is only allowed for borrowed stock.');
+    if (sourceType !== 'borrow' && (sourceName !== null || sourcePhone !== null)) {
+      throw new BadRequestException('Source name and phone are only allowed for borrowed stock.');
     }
 
     const id = await this.dataSource.transaction(async (manager) => {
@@ -138,6 +139,7 @@ export class ReceiptsService {
           supplierInvoiceNo: dto.supplier_invoice_no?.trim() || null,
           sourceType,
           sourceName,
+          sourcePhone,
           receivedAt: dto.received_at ?? today,
           totalCost: 0,
           note: dto.note?.trim() || null,

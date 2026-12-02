@@ -16,6 +16,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import type { AuthenticatedUser } from '../../common/types/authenticated-user';
 import { PairDeviceDto } from './dto/pair-device.dto';
+import { SyncCommandsDto } from './dto/sync-commands.dto';
 import {
   DesktopDeviceAuthGuard,
   type DesktopDeviceRequest,
@@ -69,5 +70,20 @@ export class DesktopSyncController {
   })
   bootstrap(@Req() request: DesktopDeviceRequest) {
     return this.desktopSyncService.bootstrap(request.desktopDevice);
+  }
+
+  @Post('commands')
+  @UseGuards(DesktopDeviceAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Apply queued offline desktop commands',
+    description:
+      'Commands are processed in order and deduplicated by device and command ID. Each result reports whether it was applied or rejected.',
+  })
+  syncCommands(
+    @Req() request: DesktopDeviceRequest,
+    @Body() input: SyncCommandsDto,
+  ) {
+    return this.desktopSyncService.syncCommands(request.desktopDevice, input);
   }
 }

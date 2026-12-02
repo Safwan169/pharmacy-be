@@ -161,6 +161,16 @@ export class CreateReceiptDto {
   @IsOptional()
   source_name?: string;
 
+  @ApiPropertyOptional({
+    example: '+8801712345678',
+    maxLength: 20,
+    description: 'Optional contact number for the store that lent the stock.',
+  })
+  @IsString()
+  @MaxLength(20)
+  @IsOptional()
+  source_phone?: string;
+
   @ApiPropertyOptional({ example: 2 })
   @Type(() => Number)
   @IsInt()

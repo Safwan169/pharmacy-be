@@ -375,6 +375,7 @@ export class SalesService {
           totalAmount: totals.totalAmount,
           paymentMethod: dto.payment_method,
           customerId,
+          customerPhoneSnapshot: dto.customer_phone?.trim() || null,
           amountTendered,
           changeGiven,
           bkashTrxId:

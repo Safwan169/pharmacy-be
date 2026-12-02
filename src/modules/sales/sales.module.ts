@@ -27,7 +27,12 @@ import { SalesService } from './sales.service';
     PricingModule,
   ],
   controllers: [SalesController],
-  providers: [SalesService, InvoicePdfService, ReceiptPdfService, ReturnsService],
-  exports: [SalesService, ReceiptPdfService],
+  providers: [
+    SalesService,
+    InvoicePdfService,
+    ReceiptPdfService,
+    ReturnsService,
+  ],
+  exports: [SalesService, ReturnsService, ReceiptPdfService],
 })
 export class SalesModule {}
