@@ -23,7 +23,11 @@ import { ListSalesQueryDto } from './dto/list-sales-query.dto';
 import { SaleItem } from './entities/sale-item.entity';
 import { Sale } from './entities/sale.entity';
 
-import { fromMinorUnits, toMinorUnits, toWholeTakaMinor } from '../../common/money';
+import {
+  fromMinorUnits,
+  toMinorUnits,
+  toWholeTakaMinor,
+} from '../../common/money';
 
 /** A basket item after pricing — possibly one of two halves of a split line. */
 interface PricedSaleLine {
@@ -37,21 +41,33 @@ interface PricedSaleLine {
   discountMinor?: number;
 }
 
+function checkoutLineKey(
+  item: Pick<CheckoutDto['items'][number], 'variant_id' | 'unit_id'>,
+): string {
+  return `${item.variant_id}:${item.unit_id}`;
+}
+
 /** Split a bill-level flat discount in cents, with rounding remainder preserved. */
-function allocateProportionally(totalMinor: number, weights: number[]): number[] {
+function allocateProportionally(
+  totalMinor: number,
+  weights: number[],
+): number[] {
   const sum = weights.reduce((total, weight) => total + weight, 0);
   if (sum <= 0 || totalMinor <= 0) return weights.map(() => 0);
   const exact = weights.map((weight) => (totalMinor * weight) / sum);
   const shares = exact.map(Math.floor);
-  let remainder = totalMinor - shares.reduce((total, share) => total + share, 0);
-  const order = exact.map((value, index) => ({ index, remainder: value - shares[index] }))
+  let remainder =
+    totalMinor - shares.reduce((total, share) => total + share, 0);
+  const order = exact
+    .map((value, index) => ({ index, remainder: value - shares[index] }))
     .sort((a, b) => b.remainder - a.remainder);
-  for (let i = 0; i < remainder; i += 1) shares[order[i % order.length].index] += 1;
+  for (let i = 0; i < remainder; i += 1)
+    shares[order[i % order.length].index] += 1;
   return shares;
 }
 
 function wholeTakaDiscount(amountMinor: number): number {
-  return Math.round(amountMinor / 100) * 100;
+  return Math.ceil(amountMinor / 100) * 100;
 }
 
 function wholeTakaCapacity(amountMinor: number): number {
@@ -96,9 +112,14 @@ export class SalesService {
         reason: 'paid_now_not_due',
       });
     }
-    if (dto.payment_method === 'due' && dto.customer_id === undefined && dto.customer === undefined) {
+    if (
+      dto.payment_method === 'due' &&
+      dto.customer_id === undefined &&
+      dto.customer === undefined
+    ) {
       throw new BadRequestException({
-        message: 'A due sale needs a customer: send customer_id or customer { name, phone }.',
+        message:
+          'A due sale needs a customer: send customer_id or customer { name, phone }.',
         reason: 'customer_required',
       });
     }
@@ -113,7 +134,8 @@ export class SalesService {
       }
       bankName =
         (await this.settingsService.bankNames()).find(
-          (name) => name.toLocaleLowerCase() === requestedBank.toLocaleLowerCase(),
+          (name) =>
+            name.toLocaleLowerCase() === requestedBank.toLocaleLowerCase(),
         ) ?? null;
       if (bankName === null) {
         throw new BadRequestException({
@@ -135,10 +157,11 @@ export class SalesService {
       });
       const variantsById = new Map(variants.map((v) => [v.id, v]));
       // Resolved per line: the unit sold and how many base units that moves.
-      const lineUnits = new Map<number, VariantUnit>();
+      const lineUnits = new Map<string, VariantUnit>();
       const lineMinimumPrices = new Map<number, number | null>();
       // Which batches each line draws from, soonest expiry first.
-      const lineBatches = new Map<number, BatchAllocation[]>();
+      const lineBatches = new Map<string, BatchAllocation[]>();
+      const requestedStockByVariant = new Map<number, number>();
 
       const failures: CheckoutItemFailureDto[] = [];
       for (const item of dto.items) {
@@ -195,7 +218,8 @@ export class SalesService {
           });
           continue;
         }
-        lineUnits.set(item.variant_id, unit);
+        const lineKey = checkoutLineKey(item);
+        lineUnits.set(lineKey, unit);
         lineMinimumPrices.set(item.variant_id, variant.minimumPrice);
         if (item.stock_source !== undefined) {
           if (
@@ -206,34 +230,101 @@ export class SalesService {
               'A borrowed stock line needs the name of the other store.',
             );
           }
-          lineBatches.set(item.variant_id, []);
+          lineBatches.set(lineKey, []);
           continue;
         }
-        // Stock is what the unexpired batches hold, not the raw total.
+        requestedStockByVariant.set(
+          variant.id,
+          (requestedStockByVariant.get(variant.id) ?? 0) +
+            item.quantity * unit.qtyInBase,
+        );
+      }
+
+      for (const [
+        variantId,
+        requestedBaseQuantity,
+      ] of requestedStockByVariant) {
+        // Allocate once per variant so separate unit lines cannot reserve the
+        // same batch stock more than once.
         const allocation = await this.stockService.allocate(
           manager,
-          variant.id,
-          item.quantity * unit.qtyInBase,
+          variantId,
+          requestedBaseQuantity,
         );
         if (!allocation.ok) {
-          const available = Math.floor(allocation.available / unit.qtyInBase);
-          failures.push({
-            variant_id: item.variant_id,
-            unit_id: item.unit_id,
-            reason:
-              allocation.reason === 'expired_only'
-                ? 'expired_only'
-                : 'insufficient_stock',
-            message:
-              allocation.reason === 'expired_only'
-                ? 'The only stock left has expired and cannot be sold.'
-                : `Only ${available} ${unit.name} in stock, ${item.quantity} requested.`,
-            requested_quantity: item.quantity,
-            available_quantity: available,
-          });
+          let requestedBeforeLine = 0;
+          for (const item of dto.items) {
+            if (
+              item.variant_id !== variantId ||
+              item.stock_source !== undefined
+            ) {
+              continue;
+            }
+            const variant = variantsById.get(variantId)!;
+            const unit = variant.units.find(
+              (candidate) => candidate.id === item.unit_id,
+            )!;
+            const lineBaseQuantity = item.quantity * unit.qtyInBase;
+            if (requestedBeforeLine + lineBaseQuantity > allocation.available) {
+              const available = Math.floor(
+                Math.max(0, allocation.available - requestedBeforeLine) /
+                  unit.qtyInBase,
+              );
+              failures.push({
+                variant_id: item.variant_id,
+                unit_id: item.unit_id,
+                reason:
+                  allocation.reason === 'expired_only'
+                    ? 'expired_only'
+                    : 'insufficient_stock',
+                message:
+                  allocation.reason === 'expired_only'
+                    ? 'The only stock left has expired and cannot be sold.'
+                    : `Only ${available} ${unit.name} in stock, ${item.quantity} requested.`,
+                requested_quantity: item.quantity,
+                available_quantity: available,
+              });
+              break;
+            }
+            requestedBeforeLine += lineBaseQuantity;
+          }
           continue;
         }
-        lineBatches.set(item.variant_id, allocation.allocations);
+
+        const remainingAllocations = allocation.allocations.map((row) => ({
+          ...row,
+        }));
+        let allocationIndex = 0;
+        for (const item of dto.items) {
+          if (
+            item.variant_id !== variantId ||
+            item.stock_source !== undefined
+          ) {
+            continue;
+          }
+          const unit = variantsById
+            .get(variantId)!
+            .units.find((candidate) => candidate.id === item.unit_id)!;
+          let remaining = item.quantity * unit.qtyInBase;
+          const lineAllocations: BatchAllocation[] = [];
+          while (remaining > 0) {
+            const currentAllocation = remainingAllocations[allocationIndex];
+            if (!currentAllocation) {
+              throw new Error(
+                'Stock allocation could not be split by sale line',
+              );
+            }
+            const take = Math.min(currentAllocation.quantity, remaining);
+            lineAllocations.push({
+              batch: currentAllocation.batch,
+              quantity: take,
+            });
+            currentAllocation.quantity -= take;
+            remaining -= take;
+            if (currentAllocation.quantity === 0) allocationIndex += 1;
+          }
+          lineBatches.set(checkoutLineKey(item), lineAllocations);
+        }
       }
       if (failures.length > 0) {
         throw rejectCheckout(failures);
@@ -248,16 +339,35 @@ export class SalesService {
       );
       const priced: PricedSaleLine[] = [];
       for (const item of dto.items) {
-        const unit = lineUnits.get(item.variant_id)!;
-        const allocations = lineBatches.get(item.variant_id)!;
+        const lineKey = checkoutLineKey(item);
+        const unit = lineUnits.get(lineKey)!;
+        const allocations = lineBatches.get(lineKey)!;
         const waiting = pending.get(item.variant_id);
-        const newPrice = waiting?.unitPrices.find((p) => p.unit_id === unit.id)?.price;
+        const newPrice = waiting?.unitPrices.find(
+          (p) => p.unit_id === unit.id,
+        )?.price;
         const oldBase = waiting
-          ? allocations.filter((a) => a.batch.id < waiting.afterBatchId).reduce((s, a) => s + a.quantity, 0)
+          ? allocations
+              .filter((a) => a.batch.id < waiting.afterBatchId)
+              .reduce((s, a) => s + a.quantity, 0)
           : 0;
-        const oldUnits = waiting ? Math.min(item.quantity, Math.floor(oldBase / unit.qtyInBase)) : item.quantity;
-        if (waiting === undefined || newPrice === undefined || newPrice === unit.price! || oldUnits === item.quantity) {
-          priced.push({ item, unit, unitPrice: unit.price!, quantity: item.quantity, allocations, oldPrice: false });
+        const oldUnits = waiting
+          ? Math.min(item.quantity, Math.floor(oldBase / unit.qtyInBase))
+          : item.quantity;
+        if (
+          waiting === undefined ||
+          newPrice === undefined ||
+          newPrice === unit.price! ||
+          oldUnits === item.quantity
+        ) {
+          priced.push({
+            item,
+            unit,
+            unitPrice: unit.price!,
+            quantity: item.quantity,
+            allocations,
+            oldPrice: false,
+          });
           continue;
         }
         if (oldUnits > 0) {
@@ -266,7 +376,9 @@ export class SalesService {
             unit,
             unitPrice: unit.price!,
             quantity: oldUnits,
-            allocations: allocations.filter((a) => a.batch.id < waiting.afterBatchId),
+            allocations: allocations.filter(
+              (a) => a.batch.id < waiting.afterBatchId,
+            ),
             oldPrice: true,
           });
         }
@@ -275,47 +387,77 @@ export class SalesService {
           unit,
           unitPrice: newPrice,
           quantity: item.quantity - oldUnits,
-          allocations: allocations.filter((a) => a.batch.id >= waiting.afterBatchId),
+          allocations: allocations.filter(
+            (a) => a.batch.id >= waiting.afterBatchId,
+          ),
           oldPrice: false,
         });
       }
 
-      const itemDiscountMode = dto.items.some((item) => (item.discount_percent ?? 0) > 0);
+      const itemDiscountMode = dto.items.some(
+        (item) => (item.discount_percent ?? 0) > 0,
+      );
       if (itemDiscountMode && dto.discount !== undefined) {
-        throw new BadRequestException('Use either product discounts or one whole-sale discount, not both.');
+        throw new BadRequestException(
+          'Use either product discounts or one whole-sale discount, not both.',
+        );
       }
-      const lineSubtotalsMinor = priced.map((line) => toMinorUnits(line.unitPrice) * line.quantity);
-      const subtotalMinor = lineSubtotalsMinor.reduce((total, value) => total + value, 0);
-      const globalDiscountMinorRaw = dto.discount === undefined
-        ? 0
-        : toMinorUnits(computeCheckoutTotals(
-            priced.map((line) => ({ unitPrice: line.unitPrice, quantity: line.quantity })),
-            dto.discount,
-          ).discountAmount);
+      const lineSubtotalsMinor = priced.map((line) =>
+        toWholeTakaMinor(toMinorUnits(line.unitPrice) * line.quantity),
+      );
+      const subtotalMinor = lineSubtotalsMinor.reduce(
+        (total, value) => total + value,
+        0,
+      );
+      const globalDiscountMinorRaw =
+        dto.discount === undefined
+          ? 0
+          : toMinorUnits(
+              computeCheckoutTotals(
+                lineSubtotalsMinor.map((lineTotal) => ({
+                  unitPrice: fromMinorUnits(lineTotal),
+                  quantity: 1,
+                })),
+                dto.discount,
+              ).discountAmount,
+            );
       const globalDiscountMinor = wholeTakaDiscount(globalDiscountMinorRaw);
-      const globalShares = allocateProportionally(globalDiscountMinor / 100, lineSubtotalsMinor)
-        .map((taka) => taka * 100);
+      const globalShares = allocateProportionally(
+        globalDiscountMinor / 100,
+        lineSubtotalsMinor,
+      ).map((taka) => taka * 100);
       const floorFailures: CheckoutItemFailureDto[] = [];
       priced.forEach((line, index) => {
         const floor = lineMinimumPrices.get(line.item.variant_id);
         const lineMinor = lineSubtotalsMinor[index];
-        const floorMinor = floor === null || floor === undefined
-          ? 0
-          : toMinorUnits(floor * line.unit.qtyInBase) * line.quantity;
+        const floorMinor =
+          floor === null || floor === undefined
+            ? 0
+            : toMinorUnits(floor * line.unit.qtyInBase) * line.quantity;
         const exactCapacity = Math.max(0, lineMinor - floorMinor);
         const capacity = wholeTakaCapacity(exactCapacity);
-        const requestedRate = dto.items.find((item) => item.variant_id === line.item.variant_id)?.discount_percent ?? 0;
+        const requestedRate = line.item.discount_percent ?? 0;
         const maxRate = lineMinor <= 0 ? 0 : (exactCapacity * 100) / lineMinor;
         const lineDiscountMinor = itemDiscountMode
-          ? Math.min(wholeTakaDiscount(Math.round((lineMinor * requestedRate) / 100)), capacity)
+          ? Math.min(
+              wholeTakaDiscount(
+                Math.ceil((lineMinor * requestedRate) / 100),
+              ),
+              capacity,
+            )
           : Math.min(globalShares[index], capacity);
         line.discountMinor = lineDiscountMinor;
-        if (lineMinor < floorMinor || (itemDiscountMode && requestedRate > maxRate + 0.000001) || lineDiscountMinor > capacity) {
+        if (
+          lineMinor < floorMinor ||
+          (itemDiscountMode && requestedRate > maxRate + 0.000001) ||
+          lineDiscountMinor > capacity
+        ) {
           floorFailures.push({
             variant_id: line.item.variant_id,
             unit_id: line.unit.id,
             reason: 'minimum_price',
-            message: 'The discount would take this item below its minimum selling price.',
+            message:
+              'The discount would take this item below its minimum selling price.',
             requested_quantity: line.quantity,
           });
         }
@@ -348,7 +490,9 @@ export class SalesService {
             reason: 'cash_tender_required',
           });
         }
-        const tenderedMinor = toWholeTakaMinor(toMinorUnits(dto.amount_tendered));
+        const tenderedMinor = toWholeTakaMinor(
+          toMinorUnits(dto.amount_tendered),
+        );
         if (tenderedMinor < totalMinor) {
           throw new BadRequestException({
             message: 'The cash handed over is less than the total.',
@@ -359,7 +503,11 @@ export class SalesService {
         changeGiven = fromMinorUnits(tenderedMinor - totalMinor);
       }
       if (dto.payment_method === 'due') {
-        customerId = await this.resolveCustomer(manager, dto.customer_id, dto.customer);
+        customerId = await this.resolveCustomer(
+          manager,
+          dto.customer_id,
+          dto.customer,
+        );
         paidMinor = 0;
         dueMinor = totalMinor;
       }
@@ -369,8 +517,10 @@ export class SalesService {
         manager.create(Sale, {
           invoiceNumber: await this.nextInvoiceNumber(manager),
           subtotal: totals.subtotal,
-          discountType: itemDiscountMode ? null : dto.discount?.type ?? null,
-          discountValue: itemDiscountMode ? null : dto.discount?.value ?? null,
+          discountType: itemDiscountMode ? null : (dto.discount?.type ?? null),
+          discountValue: itemDiscountMode
+            ? null
+            : (dto.discount?.value ?? null),
           discountAmount: totals.discountAmount,
           totalAmount: totals.totalAmount,
           paymentMethod: dto.payment_method,
@@ -379,7 +529,9 @@ export class SalesService {
           amountTendered,
           changeGiven,
           bkashTrxId:
-            dto.payment_method === 'bkash' ? dto.bkash_trx_id?.trim() || null : null,
+            dto.payment_method === 'bkash'
+              ? dto.bkash_trx_id?.trim() || null
+              : null,
           bankName,
           paidAmount: fromMinorUnits(paidMinor),
           dueAmount: fromMinorUnits(dueMinor),
@@ -398,7 +550,8 @@ export class SalesService {
         const nowMinor = toWholeTakaMinor(toMinorUnits(dto.paid_now));
         if (nowMinor > totalMinor) {
           throw new BadRequestException({
-            message: 'That is more than this bill. Enter the bill amount or less.',
+            message:
+              'That is more than this bill. Enter the bill amount or less.',
             reason: 'paid_now_over_total',
           });
         }
@@ -421,11 +574,13 @@ export class SalesService {
 
       // Deduct in a stable id order so two concurrent checkouts touching the
       // same variants take row locks in the same sequence and can't deadlock.
-      const ordered = [...dto.items].sort((a, b) => a.variant_id - b.variant_id);
+      const ordered = [...dto.items].sort(
+        (a, b) => a.variant_id - b.variant_id || a.unit_id - b.unit_id,
+      );
       const items: SaleItem[] = [];
       for (const item of ordered) {
         const variant = variantsById.get(item.variant_id)!;
-        const allocations = lineBatches.get(item.variant_id)!;
+        const allocations = lineBatches.get(checkoutLineKey(item))!;
 
         for (const allocation of allocations) {
           // Zero rows means someone else bought it, it was withdrawn, or it
@@ -455,9 +610,12 @@ export class SalesService {
         // a line straddles batches, batch_id is the one it mostly came from;
         // the per-batch split is in stock_movements under this sale's id.
         for (const line of priced) {
-          if (line.item.variant_id !== item.variant_id) continue;
-          const source = line.allocations.length > 0 ? line.allocations : allocations;
-          const primary = [...source].sort((a, b) => b.quantity - a.quantity)[0];
+          if (checkoutLineKey(line.item) !== checkoutLineKey(item)) continue;
+          const source =
+            line.allocations.length > 0 ? line.allocations : allocations;
+          const primary = [...source].sort(
+            (a, b) => b.quantity - a.quantity,
+          )[0];
           items.push(
             manager.create(SaleItem, {
               saleId: sale.id,
@@ -467,7 +625,9 @@ export class SalesService {
               brandNameSnapshot: variant.product.brandName,
               dosageFormSnapshot: variant.dosageForm,
               strengthSnapshot: variant.strength,
-              unitNameSnapshot: line.oldPrice ? `${line.unit.name} (old price)` : line.unit.name,
+              unitNameSnapshot: line.oldPrice
+                ? `${line.unit.name} (old price)`
+                : line.unit.name,
               qtyInBase: line.unit.qtyInBase,
               baseQtyDeducted: item.stock_source
                 ? 0
@@ -487,8 +647,8 @@ export class SalesService {
       }
       await manager.save(items);
       // A parked price change goes live the moment the old batches are gone.
-      for (const item of ordered) {
-        await this.pendingPrices.activateIfDue(manager, item.variant_id, userId);
+      for (const variantId of new Set(ordered.map((item) => item.variant_id))) {
+        await this.pendingPrices.activateIfDue(manager, variantId, userId);
       }
       return sale.id;
     });
@@ -502,7 +662,9 @@ export class SalesService {
   ): Promise<PaginatedDto<Sale>> {
     const qb = this.baseQuery();
     if (onlyCashierId !== undefined) {
-      qb.andWhere('sale.createdById = :cashierId', { cashierId: onlyCashierId });
+      qb.andWhere('sale.createdById = :cashierId', {
+        cashierId: onlyCashierId,
+      });
     }
 
     if (query.search !== undefined) {
@@ -590,7 +752,9 @@ export class SalesService {
     inline: { name: string; phone?: string } | undefined,
   ): Promise<number> {
     if (customerId !== undefined) {
-      const found = await manager.findOne(Customer, { where: { id: customerId } });
+      const found = await manager.findOne(Customer, {
+        where: { id: customerId },
+      });
       if (!found || !found.isActive) {
         throw new BadRequestException({
           message: 'That customer does not exist.',
@@ -658,28 +822,38 @@ export class SalesService {
     return this.salesRepository
       .createQueryBuilder('sale')
       .leftJoin('sale.createdBy', 'cashier')
-      .addSelect(['cashier.id', 'cashier.email', 'cashier.name', 'cashier.role'])
+      .addSelect([
+        'cashier.id',
+        'cashier.email',
+        'cashier.name',
+        'cashier.role',
+      ])
       .leftJoinAndSelect('sale.customer', 'customer');
   }
 }
 
 function findDuplicateVariants(
-  items: { variant_id: number; quantity: number }[],
+  items: { variant_id: number; unit_id: number; quantity: number }[],
 ): CheckoutItemFailureDto[] {
-  const seen = new Set<number>();
-  const duplicated = new Set<number>();
+  const seen = new Set<string>();
+  const duplicated = new Map<string, { variant_id: number; unit_id: number }>();
   for (const item of items) {
-    if (seen.has(item.variant_id)) {
-      duplicated.add(item.variant_id);
+    const key = checkoutLineKey(item);
+    if (seen.has(key)) {
+      duplicated.set(key, {
+        variant_id: item.variant_id,
+        unit_id: item.unit_id,
+      });
     }
-    seen.add(item.variant_id);
+    seen.add(key);
   }
 
-  return [...duplicated].map((variantId) => ({
-    variant_id: variantId,
+  return [...duplicated.values()].map(({ variant_id, unit_id }) => ({
+    variant_id,
+    unit_id,
     reason: 'duplicate_item' as const,
     message:
-      'This variant appears more than once. Combine it into a single line with the total quantity.',
+      'This selling unit appears more than once. Combine it into one line with the total quantity.',
   }));
 }
 

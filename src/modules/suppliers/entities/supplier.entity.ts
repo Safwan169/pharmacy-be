@@ -3,6 +3,7 @@ import {
   Column,
   CreateDateColumn,
   Entity,
+  Index,
   PrimaryGeneratedColumn,
   Unique,
   UpdateDateColumn,
@@ -12,6 +13,10 @@ import { numericTransformer } from '../../../common/transformers/numeric.transfo
 /** Who the shop buys from. Referenced by stock receipts. */
 @Entity({ name: 'suppliers' })
 @Unique('uq_suppliers_name', ['name'])
+@Index('uq_suppliers_phone', ['phone'], {
+  unique: true,
+  where: '"phone" IS NOT NULL',
+})
 export class Supplier {
   @ApiProperty({ example: 1 })
   @PrimaryGeneratedColumn()
@@ -32,7 +37,8 @@ export class Supplier {
   @ApiProperty({ example: true })
   @ApiProperty({
     example: 12500,
-    description: 'What the shop still owes this supplier across all deliveries.',
+    description:
+      'What the shop still owes this supplier across all deliveries.',
   })
   @Column({
     name: 'due_balance',

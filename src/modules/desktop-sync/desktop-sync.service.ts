@@ -23,6 +23,8 @@ import { ReceiptsService } from '../stock/receipts.service';
 import { Supplier } from '../suppliers/entities/supplier.entity';
 import { SyncCommandsDto, DesktopCommandDto } from './dto/sync-commands.dto';
 import { SettingsService } from '../settings/settings.service';
+import { CreateVariantDto } from '../product-variants/dto/create-variant.dto';
+import { ProductVariantsService } from '../product-variants/product-variants.service';
 import { DesktopSyncDevice } from './entities/desktop-sync-device.entity';
 import { PairDeviceDto } from './dto/pair-device.dto';
 
@@ -131,6 +133,7 @@ export class DesktopSyncService {
     private readonly returnsService: ReturnsService,
     private readonly customersService: CustomersService,
     private readonly receiptsService: ReceiptsService,
+    private readonly variantsService: ProductVariantsService,
   ) {}
 
   async syncCommands(
@@ -224,6 +227,92 @@ export class DesktopSyncService {
     const payload = objectValue(command.payload, 'command payload');
     const mappings: EntityMapping[] = [];
 
+    if (command.command_type === 'variant.create') {
+      if (device.role !== 'owner') {
+        throw new ForbiddenException(
+          'Only an owner device can add medicines to the catalogue.',
+        );
+      }
+      const brandName = stringValue(payload.brand_name, 'brand name').trim();
+      const manufacturerName = stringValue(
+        payload.manufacturer_name,
+        'manufacturer name',
+      ).trim();
+      const genericName =
+        payload.generic_name == null
+          ? undefined
+          : stringValue(payload.generic_name, 'generic name').trim();
+      const dosageForm = stringValue(payload.dosage_form, 'dosage form').trim();
+      const strength =
+        payload.strength == null
+          ? undefined
+          : stringValue(payload.strength, 'strength').trim();
+      const packSize =
+        payload.pack_size == null
+          ? undefined
+          : numberValue(payload.pack_size, 'pack size');
+      if (!brandName || brandName.length > 255) {
+        throw new BadRequestException(
+          'Medicine name must be 1-255 characters.',
+        );
+      }
+      if (!manufacturerName || manufacturerName.length > 255) {
+        throw new BadRequestException('Manufacturer must be 1-255 characters.');
+      }
+      if (genericName && genericName.length > 255) {
+        throw new BadRequestException(
+          'Generic name must be 255 characters or fewer.',
+        );
+      }
+      if (!dosageForm || dosageForm.length > 100) {
+        throw new BadRequestException('Dosage form must be 1-100 characters.');
+      }
+      if (strength && strength.length > 100) {
+        throw new BadRequestException(
+          'Strength must be 100 characters or fewer.',
+        );
+      }
+      if (packSize !== undefined && (packSize < 1 || packSize > 100_000)) {
+        throw new BadRequestException('Pack size must be from 1 to 100000.');
+      }
+      const variant = await this.variantsService.create({
+        brand_name: brandName,
+        manufacturer_name: manufacturerName,
+        ...(genericName ? { generic_name: genericName } : {}),
+        ...(payload.type == null
+          ? {}
+          : {
+              type: enumValue(
+                payload.type,
+                ['allopathic', 'herbal'] as const,
+                'medicine type',
+              ),
+            }),
+        dosage_form: dosageForm,
+        ...(strength ? { strength } : {}),
+        ...(packSize === undefined ? {} : { pack_size: packSize }),
+      } satisfies CreateVariantDto);
+      mappings.push(
+        {
+          client_id: stringValue(
+            payload.variant_client_id,
+            'variant client id',
+          ),
+          entity_type: 'variant',
+          server_id: variant.id,
+        },
+        {
+          client_id: stringValue(
+            payload.product_client_id,
+            'product client id',
+          ),
+          entity_type: 'product',
+          server_id: variant.productId,
+        },
+      );
+      return { result: variant, mappings };
+    }
+
     if (command.command_type === 'supplier.create') {
       if (device.role !== 'owner') {
         throw new ForbiddenException(
@@ -235,7 +324,9 @@ export class DesktopSyncService {
         'supplier client id',
       );
       const name = stringValue(payload.name, 'supplier name').trim();
-      const phone = optionalString(payload.phone, 'supplier phone')?.trim();
+      const phone = optionalString(payload.phone, 'supplier phone')
+        ?.replace(/[^\d+]/g, '')
+        .trim();
       if (!name || name.length > 150) {
         throw new BadRequestException(
           'Supplier name must be 1-150 characters.',
@@ -250,6 +341,16 @@ export class DesktopSyncService {
         .createQueryBuilder('supplier')
         .where('LOWER(supplier.name) = LOWER(:name)', { name })
         .getOne();
+      if (phone) {
+        const phoneOwner = await this.suppliers.findOne({
+          where: { phone },
+        });
+        if (phoneOwner && phoneOwner.id !== supplier?.id) {
+          throw new ConflictException(
+            `${phoneOwner.name} already has that phone number.`,
+          );
+        }
+      }
       if (!supplier) {
         supplier = await this.suppliers.save(
           this.suppliers.create({ name, phone: phone || null }),
@@ -357,6 +458,10 @@ export class DesktopSyncService {
       if (!sourceItems.length)
         throw new BadRequestException('Sale has no items');
       const items: CheckoutDto['items'] = [];
+      const sourceItemRefs: Array<{
+        source: unknown;
+        item: CheckoutDto['items'][number];
+      }> = [];
       for (const source of sourceItems) {
         const row = objectValue(source, 'sale line');
         const variantId = await this.resolveId(
@@ -371,7 +476,7 @@ export class DesktopSyncService {
           row.unit_name,
           row.qty_in_base,
         );
-        items.push({
+        const item: CheckoutDto['items'][number] = {
           variant_id: variantId,
           unit_id: unitId,
           quantity: numberValue(row.quantity, 'sale quantity'),
@@ -389,7 +494,9 @@ export class DesktopSyncService {
                   : {}),
               }
             : {}),
-        });
+        };
+        items.push(item);
+        sourceItemRefs.push({ source, item });
       }
       const customerId =
         payload.customer_client_id == null
@@ -471,10 +578,21 @@ export class DesktopSyncService {
         entity_type: 'sale',
         server_id: sale.id,
       });
-      for (const [index, source] of sourceItems.entries()) {
+      const mappedSaleItemIds = new Set<number>();
+      for (const { source, item } of sourceItemRefs) {
         const row = objectValue(source, 'sale line');
-        const saleItem = sale.items[index];
+        const saleItem = sale.items.find(
+          (candidate) =>
+            !mappedSaleItemIds.has(candidate.id) &&
+            candidate.productVariantId === item.variant_id &&
+            candidate.qtyInBase ===
+              numberValue(row.qty_in_base, 'sale base quantity') &&
+            (candidate.unitNameSnapshot === row.unit_name ||
+              candidate.unitNameSnapshot ===
+                `${String(row.unit_name)} (old price)`),
+        );
         if (row.desktop_item_client_id && saleItem) {
+          mappedSaleItemIds.add(saleItem.id);
           mappings.push({
             client_id: stringValue(
               row.desktop_item_client_id,

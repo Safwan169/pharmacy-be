@@ -20,6 +20,11 @@ import {
 } from './dto/supplier.dto';
 import { Supplier } from './entities/supplier.entity';
 
+function normalisePhone(phone: string | null | undefined): string | null {
+  const normalized = (phone ?? '').replace(/[^\d+]/g, '');
+  return normalized || null;
+}
+
 @Injectable()
 export class SuppliersService {
   constructor(
@@ -60,7 +65,9 @@ export class SuppliersService {
     }));
   }
 
-  async history(id: number): Promise<{ receipts: StockReceipt[]; payments: SupplierPayment[] }> {
+  async history(
+    id: number,
+  ): Promise<{ receipts: StockReceipt[]; payments: SupplierPayment[] }> {
     await this.findOne(id);
     const receipts = await this.dataSource
       .getRepository(StockReceipt)
@@ -89,7 +96,8 @@ export class SuppliersService {
         where: { id: supplierId },
         lock: { mode: 'pessimistic_write' },
       });
-      if (!supplier) throw new NotFoundException(`Supplier ${supplierId} not found`);
+      if (!supplier)
+        throw new NotFoundException(`Supplier ${supplierId} not found`);
 
       const owedMinor = toMinorUnits(supplier.dueBalance);
       const paidMinor = toMinorUnits(dto.amount);
@@ -102,7 +110,11 @@ export class SuppliersService {
       }
 
       const balanceAfter = fromMinorUnits(owedMinor - paidMinor);
-      await manager.update(Supplier, { id: supplierId }, { dueBalance: balanceAfter });
+      await manager.update(
+        Supplier,
+        { id: supplierId },
+        { dueBalance: balanceAfter },
+      );
 
       let remaining = paidMinor;
       const open = await manager
@@ -114,12 +126,17 @@ export class SuppliersService {
         .getMany();
       for (const receipt of open) {
         if (remaining <= 0) break;
-        const receiptDue = toMinorUnits(receipt.totalCost) - toMinorUnits(receipt.paidAmount);
+        const receiptDue =
+          toMinorUnits(receipt.totalCost) - toMinorUnits(receipt.paidAmount);
         const settle = Math.min(receiptDue, remaining);
         await manager.update(
           StockReceipt,
           { id: receipt.id },
-          { paidAmount: fromMinorUnits(toMinorUnits(receipt.paidAmount) + settle) },
+          {
+            paidAmount: fromMinorUnits(
+              toMinorUnits(receipt.paidAmount) + settle,
+            ),
+          },
         );
         remaining -= settle;
       }
@@ -146,9 +163,12 @@ export class SuppliersService {
   async findAll(query: ListSuppliersQueryDto): Promise<PaginatedDto<Supplier>> {
     const qb = this.suppliersRepository.createQueryBuilder('supplier');
     if (query.search !== undefined) {
-      qb.andWhere('(supplier.name ILIKE :search OR supplier.phone ILIKE :search)', {
-        search: `%${query.search}%`,
-      });
+      qb.andWhere(
+        '(supplier.name ILIKE :search OR supplier.phone ILIKE :search)',
+        {
+          search: `%${query.search}%`,
+        },
+      );
     }
     if (query.status === 'inactive') {
       qb.andWhere('supplier.isActive = false');
@@ -170,14 +190,27 @@ export class SuppliersService {
 
   async create(dto: CreateSupplierDto): Promise<Supplier> {
     const name = dto.name.trim();
-    const existing = await this.suppliersRepository.findOne({ where: { name } });
+    const existing = await this.suppliersRepository.findOne({
+      where: { name },
+    });
     if (existing) {
       throw new ConflictException(`A supplier named "${name}" already exists.`);
+    }
+    const phone = normalisePhone(dto.phone);
+    if (phone) {
+      const phoneOwner = await this.suppliersRepository.findOne({
+        where: { phone },
+      });
+      if (phoneOwner) {
+        throw new ConflictException(
+          `${phoneOwner.name} already has that phone number.`,
+        );
+      }
     }
     return this.suppliersRepository.save(
       this.suppliersRepository.create({
         name,
-        phone: dto.phone?.trim() || null,
+        phone,
         address: dto.address?.trim() || null,
       }),
     );
@@ -189,12 +222,28 @@ export class SuppliersService {
       const name = dto.name.trim();
       const clash = await this.suppliersRepository.findOne({ where: { name } });
       if (clash && clash.id !== id) {
-        throw new ConflictException(`A supplier named "${name}" already exists.`);
+        throw new ConflictException(
+          `A supplier named "${name}" already exists.`,
+        );
       }
       supplier.name = name;
     }
-    if (dto.phone !== undefined) supplier.phone = dto.phone?.trim() || null;
-    if (dto.address !== undefined) supplier.address = dto.address?.trim() || null;
+    if (dto.phone !== undefined) {
+      const phone = normalisePhone(dto.phone);
+      if (phone) {
+        const phoneOwner = await this.suppliersRepository.findOne({
+          where: { phone },
+        });
+        if (phoneOwner && phoneOwner.id !== id) {
+          throw new ConflictException(
+            `${phoneOwner.name} already has that phone number.`,
+          );
+        }
+      }
+      supplier.phone = phone;
+    }
+    if (dto.address !== undefined)
+      supplier.address = dto.address?.trim() || null;
     if (dto.is_active !== undefined) supplier.isActive = dto.is_active;
     return this.suppliersRepository.save(supplier);
   }

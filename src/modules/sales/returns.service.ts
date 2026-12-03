@@ -7,7 +7,10 @@ import {
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, EntityManager } from 'typeorm';
 import { nextDocumentNumber } from '../../common/document-number';
-import { fromMinorUnits, toMinorUnits } from '../../common/money';
+import {
+  fromMinorUnits,
+  toMinorUnits,
+} from '../../common/money';
 import { adjustCustomerBalance } from '../customers/customer-balance';
 import { civilDateIn, PHARMACY_TIME_ZONE } from '../dashboard/date-range';
 import { StockBatch } from '../stock/entities/stock-batch.entity';
@@ -190,8 +193,23 @@ export class ReturnsService {
             ? 0
             : Math.round((discountMinor * lineMinor) / subtotalMinor);
         const paidForLineMinor = lineMinor - lineDiscountMinor;
-        const refundMinor = Math.round(
-          (paidForLineMinor * line.quantity) / item.quantity,
+        const priorRefund = await manager
+          .createQueryBuilder(SaleReturnItem, 'returnItem')
+          .innerJoin('returnItem.saleReturn', 'saleReturn')
+          .select('COALESCE(SUM(returnItem.refundAmount), 0)', 'total')
+          .where('returnItem.saleItemId = :saleItemId', {
+            saleItemId: item.id,
+          })
+          .andWhere('saleReturn.saleId = :saleId', { saleId })
+          .getRawOne<{ total: string | number }>();
+        const alreadyRefundedMinor = toMinorUnits(
+          Number(priorRefund?.total ?? 0),
+        );
+        const refundMinor = Math.min(
+          Math.max(0, paidForLineMinor - alreadyRefundedMinor),
+          Math.ceil(
+            (paidForLineMinor * line.quantity) / (item.quantity * 100),
+          ) * 100,
         );
         refundTotalMinor += refundMinor;
 

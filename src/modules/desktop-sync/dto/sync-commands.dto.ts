@@ -16,6 +16,7 @@ import {
 } from 'class-validator';
 
 export const DESKTOP_COMMAND_TYPES = [
+  'variant.create',
   'customer.create',
   'supplier.create',
   'supplier.deactivate',
